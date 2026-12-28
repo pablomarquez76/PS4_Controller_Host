@@ -1,5 +1,7 @@
 #include "ps4.h"
+#include <freertos/FreeRTOS.h>
 #include <esp_system.h>
+#include <esp_timer.h>
 #include <string.h>
 #include "ps4_int.h"
 
@@ -29,7 +31,29 @@ static ps4_event_callback_t ps4_event_cb = NULL;
 static ps4_event_object_callback_t ps4_event_object_cb = NULL;
 static void* ps4_event_object = NULL;
 
-static bool is_active = false;
+static volatile bool is_active = false;
+static volatile bool in_callback = false;
+static volatile int64_t last_packet_us = 0;
+static esp_timer_handle_t watchdog = NULL;
+
+/*******************************************************************************
+**
+** Function         ps4Watchdog
+**
+** Description      This is a watchdog to checks if packages are received
+**                  and triggers the disconnection event.
+**
+**
+** Returns          void
+**
+*******************************************************************************/
+static void ps4Watchdog(void* arg) {
+  // Don´t act while a callback from user has the Bluetooth task busy
+  if (is_active && !in_callback &&
+      esp_timer_get_time() - last_packet_us > PS4_TIMEOUT_MS * 1000LL) {
+    ps4ConnectEvent(false);
+  }
+}
 
 /********************************************************************************/
 /*                      P U B L I C    F U N C T I O N S                        */
@@ -49,6 +73,13 @@ static bool is_active = false;
 void ps4Init() {
   sppInit();
   ps4_l2cap_init_services();
+
+  if (watchdog == NULL) {
+    const esp_timer_create_args_t args = { .callback = ps4Watchdog, .name = "ps4_wd" };
+    if (esp_timer_create(&args, &watchdog) == ESP_OK) {
+      esp_timer_start_periodic(watchdog, 100 * 1000);
+    }
+  }
 }
 
 /*******************************************************************************
@@ -63,6 +94,12 @@ void ps4Init() {
 **
 *******************************************************************************/
 void ps4Deinit() {
+    if (watchdog != NULL) {
+      esp_timer_stop(watchdog);
+      esp_timer_delete(watchdog);
+      watchdog = NULL;
+    }
+    ps4ConnectEvent(false);
     ps4_l2cap_deinit_services();
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 4, 1)
     esp_spp_deinit();
@@ -263,15 +300,40 @@ void ps4SetBluetoothMacAddress(const uint8_t* mac) {
 /********************************************************************************/
 /*                      L O C A L    F U N C T I O N S */
 /********************************************************************************/
+static portMUX_TYPE state_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static void ps4NotifyConnection(bool connected) {
+  if (ps4_connection_cb != NULL) {
+    ps4_connection_cb(connected);
+  }
+
+  if (ps4_connection_object_cb != NULL && ps4_connection_object != NULL) {
+    ps4_connection_object_cb(ps4_connection_object, connected);
+  }
+}
+
 void ps4ConnectEvent(uint8_t is_connected) {
   if (is_connected) {
     ps4Enable();
-  } else {
-    is_active = false;
+    return;
+  }
+
+  // Avisar una sola vez: hay dos canales y ademas el watchdog
+  portENTER_CRITICAL(&state_mux);
+  bool was_active = is_active;
+  is_active = false;
+  portEXIT_CRITICAL(&state_mux);
+
+  if (was_active) {
+    parserReset();
+    ps4NotifyConnection(false);
   }
 }
 
 void ps4PacketEvent(ps4_t ps4, ps4_event_t event) {
+  last_packet_us = esp_timer_get_time();
+  in_callback = true;
+
   // Trigger packet event, but if this is the very first packet
   // after connecting, trigger a connection event instead
   if (is_active) {
@@ -284,13 +346,9 @@ void ps4PacketEvent(ps4_t ps4, ps4_event_t event) {
     }
   } else {
     is_active = true;
-
-    if (ps4_connection_cb != NULL) {
-      ps4_connection_cb(is_active);
-    }
-
-    if (ps4_connection_object_cb != NULL && ps4_connection_object != NULL) {
-      ps4_connection_object_cb(ps4_connection_object, is_active);
-    }
+    ps4NotifyConnection(true);
   }
+
+  last_packet_us = esp_timer_get_time();
+  in_callback = false;
 }
