@@ -28,6 +28,7 @@ static void ps4_l2cap_disconnect_ind_cback(uint16_t l2cap_cid, bool ack_needed);
 static void ps4_l2cap_disconnect_cfm_cback(uint16_t l2cap_cid, uint16_t result);
 static void ps4_l2cap_data_ind_cback(uint16_t l2cap_cid, BT_HDR *p_msg);
 static void ps4_l2cap_congest_cback(uint16_t cid, bool congested);
+static void ps4_l2cap_channel_closed(uint16_t l2cap_cid);
 
 /********************************************************************************/
 /*                         L O C A L    V A R I A B L E S                       */
@@ -52,6 +53,8 @@ static tL2CAP_CFG_INFO ps4_cfg_info;
 bool is_connected = false;
 uint16_t l2cap_control_channel = 0;
 uint16_t l2cap_interrupt_channel = 0;
+
+static uint8_t packet_copy[PS4_PACKET_COPY_SIZE];
 
 /********************************************************************************/
 /*                      P U B L I C    F U N C T I O N S                        */
@@ -98,20 +101,24 @@ void ps4_l2cap_send_hid(hid_cmd_t *hid_cmd, uint8_t len) {
   uint8_t result;
   BT_HDR *p_buf;
 
-  p_buf = (BT_HDR *)osi_malloc(BT_DEFAULT_BUFFER_SIZE);
+  if (l2cap_control_channel == 0) {
+    ESP_LOGW(PS4_TAG, "[%s] not connected, command dropped", __func__);
+    return;
+  }
+
+  uint16_t total = len + (sizeof(*hid_cmd) - sizeof(hid_cmd->data));
+  p_buf = (BT_HDR *)osi_malloc(sizeof(BT_HDR) + L2CAP_MIN_OFFSET + total);
 
   if (!p_buf) {
     ESP_LOGE(PS4_TAG, "[%s] allocating buffer for sending the command failed", __func__);
+    return;
   }
 
-  p_buf->length = len + (sizeof(*hid_cmd) - sizeof(hid_cmd->data));
+  p_buf->length = total;
   p_buf->offset = L2CAP_MIN_OFFSET;
 
   memcpy((uint8_t *)(p_buf + 1) + p_buf->offset, (uint8_t *)hid_cmd, p_buf->length);
 
-  if (l2cap_control_channel == 0) {
-    ESP_LOGE(PS4_TAG, "[%s] l2cap_control_channel not initialized.", __func__);
-  }
   result = L2CA_DataWrite(l2cap_control_channel, p_buf);
 
   if (result == L2CAP_DW_SUCCESS)
@@ -180,7 +187,8 @@ static void ps4_l2cap_deinit_service(const char *name, uint16_t psm) {
 **
 *******************************************************************************/
 static void ps4_l2cap_connect_ind_cback(BD_ADDR bd_addr, uint16_t l2cap_cid, uint16_t psm, uint8_t l2cap_id) {
-  ESP_LOGI(PS4_TAG, "[%s] bd_addr: %s\n  l2cap_cid: 0x%02x\n  psm: %d\n  id: %d", __func__, bd_addr, l2cap_cid, psm, l2cap_id);
+  ESP_LOGI(PS4_TAG, "[%s] bd_addr: %02x:%02x:%02x:%02x:%02x:%02x\n  l2cap_cid: 0x%02x\n  psm: %d\n  id: %d", __func__,
+           bd_addr[0], bd_addr[1], bd_addr[2], bd_addr[3], bd_addr[4], bd_addr[5], l2cap_cid, psm, l2cap_id);
 
   /* Send connection pending response to the L2CAP layer. */
   L2CA_CONNECT_RSP(bd_addr, l2cap_id, l2cap_cid, L2CAP_CONN_PENDING, L2CAP_CONN_PENDING, NULL, NULL);
@@ -264,11 +272,10 @@ void ps4_l2cap_config_ind_cback(uint16_t l2cap_cid, tL2CAP_CFG_INFO *p_cfg) {
 *******************************************************************************/
 void ps4_l2cap_disconnect_ind_cback(uint16_t l2cap_cid, bool ack_needed) {
   ESP_LOGI(PS4_TAG, "[%s] l2cap_cid: 0x%02x\n  ack_needed: %d", __func__, l2cap_cid, ack_needed);
-  is_connected = false;
   if (ack_needed) {
     L2CA_DisconnectRsp(l2cap_cid);
   }
-  ps4ConnectEvent(is_connected);
+  ps4_l2cap_channel_closed(l2cap_cid);
 }
 
 /*******************************************************************************
@@ -283,6 +290,7 @@ void ps4_l2cap_disconnect_ind_cback(uint16_t l2cap_cid, bool ack_needed) {
 *******************************************************************************/
 static void ps4_l2cap_disconnect_cfm_cback(uint16_t l2cap_cid, uint16_t result) {
   ESP_LOGI(PS4_TAG, "[%s] l2cap_cid: 0x%02x\n  result: %d", __func__, l2cap_cid, result);
+  ps4_l2cap_channel_closed(l2cap_cid);
 }
 
 /*******************************************************************************
@@ -296,8 +304,16 @@ static void ps4_l2cap_disconnect_cfm_cback(uint16_t l2cap_cid, uint16_t result) 
 **
 *******************************************************************************/
 static void ps4_l2cap_data_ind_cback(uint16_t l2cap_cid, BT_HDR *p_buf) {
-  if (p_buf->length > 2) {
-    parsePacket(p_buf->data);
+  uint32_t size = (uint32_t)p_buf->offset + p_buf->length;
+
+  if (size >= PS4_MIN_PACKET_SIZE && p_buf->data[PS4_REPORT_ID_INDEX] == PS4_REPORT_ID) {
+    /* Own copy: p_buf freed to leave this function */
+    uint32_t n = size < PS4_PACKET_COPY_SIZE ? size : PS4_PACKET_COPY_SIZE;
+    memset(packet_copy, 0, sizeof(packet_copy));
+    memcpy(packet_copy, p_buf->data, n);
+    parsePacket(packet_copy);
+  } else {
+    ESP_LOGD(PS4_TAG, "[%s] packet ignored, size %u", __func__, (unsigned)size);
   }
 
   osi_free(p_buf);
@@ -314,4 +330,16 @@ static void ps4_l2cap_data_ind_cback(uint16_t l2cap_cid, BT_HDR *p_buf) {
 *******************************************************************************/
 static void ps4_l2cap_congest_cback(uint16_t l2cap_cid, bool congested) {
   ESP_LOGI(PS4_TAG, "[%s] l2cap_cid: 0x%02x\n  congested: %d", __func__, l2cap_cid, congested);
+}
+
+static void ps4_l2cap_channel_closed(uint16_t l2cap_cid) {
+  if (l2cap_cid == l2cap_control_channel) {
+    l2cap_control_channel = 0;
+  } else if (l2cap_cid == l2cap_interrupt_channel) {
+    l2cap_interrupt_channel = 0;
+  } else {
+    return;
+  }
+  is_connected = false;
+  ps4ConnectEvent(false);
 }
