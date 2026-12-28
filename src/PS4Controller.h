@@ -11,9 +11,9 @@ class PS4Controller {
 public:
   typedef void (*callback_t)();
 
-  ps4_t data;
-  ps4_event_t event;
-  ps4_cmd_t output;
+  ps4_t data{};
+  ps4_event_t event{};
+  ps4_cmd_t output{};
 
   PS4Controller();
 
@@ -34,6 +34,9 @@ public:
   void attach(callback_t callback);
   void attachOnConnect(callback_t callback);
   void attachOnDisconnect(callback_t callback);
+
+  // Buttons pressed from last call (don´t get lost from loop())
+  ps4_button_t takePressed();
 
   uint8_t* LatestPacket() {
     return data.latestPacket;
@@ -166,6 +169,9 @@ public:
   }
 
 private:
+  ps4_button_t _pressed{};
+  portMUX_TYPE _mux = portMUX_INITIALIZER_UNLOCKED;
+
   static void _event_callback(void* object, ps4_t data, ps4_event_t event);
   static void _connection_callback(void* object, uint8_t isConnected);
 
