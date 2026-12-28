@@ -1,4 +1,5 @@
 #include <esp_system.h>
+#include <string.h>
 
 #include "ps4.h"
 #include "ps4_int.h"
@@ -94,6 +95,10 @@ static ps4_event_callback_t ps4_event_cb = NULL;
 /********************************************************************************/
 void parserSetEventCb(ps4_event_callback_t cb) {
   ps4_event_cb = cb;
+}
+
+void parserReset() {
+  memset(&ps4, 0, sizeof(ps4));
 }
 
 void parsePacket(uint8_t* packet) {
