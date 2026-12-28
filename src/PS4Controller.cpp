@@ -97,6 +97,14 @@ void PS4Controller::sendToController() {
   ps4SetOutput(output);
 }
 
+ps4_button_t PS4Controller::takePressed() {
+  portENTER_CRITICAL(&_mux);
+  ps4_button_t pressed = _pressed;
+  _pressed = {};
+  portEXIT_CRITICAL(&_mux);
+  return pressed;
+}
+
 void PS4Controller::attach(callback_t callback) {
   _callback_event = callback;
 }
@@ -113,8 +121,16 @@ void PS4Controller::_event_callback(
   void* object, ps4_t data, ps4_event_t event) {
   PS4Controller* This = (PS4Controller*)object;
 
+  portENTER_CRITICAL(&This->_mux);
   memcpy(&This->data, &data, sizeof(ps4_t));
   memcpy(&This->event, &event, sizeof(ps4_event_t));
+
+  const uint8_t* down = (const uint8_t*)&event.button_down;
+  uint8_t* pressed = (uint8_t*)&This->_pressed;
+  for (size_t i = 0; i < sizeof(ps4_button_t); i++) {
+    pressed[i] |= down[i];
+  }
+  portEXIT_CRITICAL(&This->_mux);
 
   if (This->_callback_event) {
     This->_callback_event();
@@ -132,6 +148,15 @@ void PS4Controller::_connection_callback(void* object, uint8_t isConnected) {
       This->_callback_connect();
     }
   } else {
+    // Leave all neutral before report, keeping the pointer to the package
+    portENTER_CRITICAL(&This->_mux);
+    uint8_t* packet = This->data.latestPacket;
+    This->data = {};
+    This->data.latestPacket = packet;
+    This->event = {};
+    This->_pressed = {};
+    portEXIT_CRITICAL(&This->_mux);
+
     if (This->_callback_disconnect) {
       This->_callback_disconnect();
     }
