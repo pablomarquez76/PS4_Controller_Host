@@ -3,6 +3,17 @@
 
 #include "sdkconfig.h"
 
+/** Without packs during this time, connection is considered lost */
+#ifndef PS4_TIMEOUT_MS
+#define PS4_TIMEOUT_MS 500
+#endif
+
+/** Reads parser until byte 42 */
+#define PS4_MIN_PACKET_SIZE 43
+#define PS4_PACKET_COPY_SIZE 64
+#define PS4_REPORT_ID_INDEX 10
+#define PS4_REPORT_ID 0x11
+
 /** Check if the project is configured properly */
 #ifndef ARDUINO_ARCH_ESP32
 
@@ -68,6 +79,7 @@ void ps4PacketEvent(ps4_t ps4, ps4_event_t event);
 /********************************************************************************/
 
 void parsePacket(uint8_t* packet);
+void parserReset();
 
 /********************************************************************************/
 /*                          S P P   F U N C T I O N S */
