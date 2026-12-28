@@ -48,3 +48,5 @@ AccY() KEYWORD2
 AccZ KEYWORD2
 
 event	KEYWORD3
+
+takePressed	KEYWORD2
